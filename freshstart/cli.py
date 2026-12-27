@@ -153,6 +153,15 @@ def canonical_package(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+def canonical_wheel_version(version: str) -> str:
+    """Normalize versions using the wheel specification's filename escaping rule.
+
+    Replaces runs of characters outside [A-Za-z0-9.] with '_' and lowercases
+    for PEP 440 case-insensitivity without inventing custom SemVer equivalence rules.
+    """
+    return re.sub(r"[^A-Za-z0-9.]+", "_", version.strip()).lower()
+
+
 def verify_wheel_tags(wheel: Path, tags: list[str]) -> None:
     """Compare the filename's compressed tag set with the expanded WHEEL headers."""
     fields = wheel.stem.split("-")
@@ -313,13 +322,19 @@ def inspect_wheel(wheel: Path, report: Report) -> bool:
             if unrecorded:
                 raise ValueError(f"{len(unrecorded)} files missing from RECORD")
             verify_record(z, records, base, report)
-            filename_name = canonical_package(wheel.name.partition("-")[0])
-            dist_name = base.removesuffix(".dist-info").rpartition("-")[0]
+            verify_wheel_tags(wheel, tags)
+            filename_fields = wheel.stem.split("-")
+            filename_name = canonical_package(filename_fields[0])
+            filename_version = canonical_wheel_version(filename_fields[1])
+            dist_name, _, dist_version = base.removesuffix(".dist-info").rpartition("-")
             if filename_name != canonical_package(report.package):
                 raise ValueError("wheel filename distribution does not match METADATA Name")
             if filename_name != canonical_package(dist_name):
                 raise ValueError("wheel filename distribution does not match .dist-info directory")
-            verify_wheel_tags(wheel, tags)
+            if filename_version != canonical_wheel_version(report.version):
+                raise ValueError("wheel filename version does not match METADATA Version")
+            if filename_version != canonical_wheel_version(dist_version):
+                raise ValueError("wheel filename version does not match .dist-info directory")
             entrypoint_path = f"{base}/entry_points.txt"
             if entrypoint_path in files:
                 config = configparser.ConfigParser(interpolation=None)

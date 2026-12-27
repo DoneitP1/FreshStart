@@ -61,6 +61,60 @@ class TestFreshStart(unittest.TestCase):
         self.assertEqual(response.returncode, 1)
         self.assertIn("does not match .dist-info directory", response.stdout)
 
+    def test_mismatched_filename_version_rejected_statically(self):
+        path = self.root / "freshstart_demo-9.9.0-py3-none-any.whl"
+        path.write_bytes(self.good.read_bytes())
+        response = self.cli(path, "--json")
+        self.assertEqual(response.returncode, 1)
+        payload = json.loads(response.stdout)
+        archive = next(c for c in payload["checks"] if c["phase"] == "archive")
+        self.assertEqual(archive["status"], "fail")
+        self.assertIn("METADATA Version", archive["detail"])
+
+    def test_mismatched_dist_info_version_rejected_statically(self):
+        out_dir = self.root / "dist_version_mismatch"
+        out_dir.mkdir(exist_ok=True)
+        path = out_dir / "freshstart_demo-0.1.0-py3-none-any.whl"
+        old, new = "freshstart_demo-0.1.0.dist-info", "freshstart_demo-0.2.0.dist-info"
+        with zipfile.ZipFile(self.good) as source, zipfile.ZipFile(path, "w") as target:
+            for name in source.namelist():
+                data = source.read(name)
+                if name.endswith("/RECORD"):
+                    data = data.replace(old.encode(), new.encode())
+                target.writestr(name.replace(old, new), data)
+        response = self.cli(path, "--json")
+        self.assertEqual(response.returncode, 1)
+        self.assertIn("version does not match .dist-info", response.stdout)
+
+    def test_valid_version_with_build_tag_and_normalization_accepted(self):
+        import base64
+        import hashlib
+
+        build_path = self.root / "freshstart_demo-0.1.0-1-py3-none-any.whl"
+        build_path.write_bytes(self.good.read_bytes())
+        response = self.cli(build_path, "--json")
+        self.assertEqual(response.returncode, 0, response.stdout)
+
+        norm_path = self.root / "freshstart_demo-0.1.0_rc1-2b-py3-none-any.whl"
+        old_dist = "freshstart_demo-0.1.0.dist-info"
+        new_dist = "freshstart_demo-0.1.0_rc1.dist-info"
+        with zipfile.ZipFile(self.good) as source, zipfile.ZipFile(norm_path, "w") as target:
+            entries = []
+            for name in source.namelist():
+                if name.endswith("/RECORD"):
+                    continue
+                data = source.read(name)
+                if name.endswith("/METADATA"):
+                    data = data.replace(b"Version: 0.1.0", b"Version: 0.1.0+RC1")
+                new_name = name.replace(old_dist, new_dist)
+                target.writestr(new_name, data)
+                digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode("ascii").rstrip("=")
+                entries.append(f"{new_name},sha256={digest},{len(data)}")
+            entries.append(f"{new_dist}/RECORD,,")
+            target.writestr(f"{new_dist}/RECORD", "\n".join(entries) + "\n")
+        response = self.cli(norm_path, "--json")
+        self.assertEqual(response.returncode, 0, response.stdout)
+
     def test_run_requires_explicit_permission(self):
         response = self.cli(self.good, "--import", "freshstart_demo")
         self.assertEqual(response.returncode, 2)
