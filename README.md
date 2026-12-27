@@ -195,6 +195,26 @@ keys, and requires integer JSON literals for byte limits (`1.0` and `1e3`
 are not accepted). A structurally valid contract can still fail if its package
 name, globs, entry points or size budgets do not match the actual wheel.
 
+### Inspect a whole release directory
+
+When a release produces several platform wheels, check them together without
+installing or executing any package:
+
+```bash
+python -m freshstart --batch dist/
+python -m freshstart --batch dist/ --contract release-contract.json --json
+```
+
+Batch mode inspects regular `.whl` files directly in the selected local directory,
+in filename order. It ignores other files and nested directories, refuses wheel
+symlinks, and applies the same optional contract to each wheel. It does **not**
+support runtime smoke checks or release comparisons.
+
+The JSON report has `mode: "batch"`, a `summary` with `total`, `passed`, and
+`failed` counts, and a `results` array of ordinary per-wheel static reports.
+Exit status is 0 if all wheels pass, 1 if any wheel fails, or 2 for invalid or
+empty input. All wheels are checked even when one fails.
+
 ## What it checks
 
 - Static wheel structure, metadata and RECORD path coverage.
