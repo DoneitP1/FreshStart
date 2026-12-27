@@ -111,6 +111,11 @@ The two wheels must declare the same distribution. No previous-release wheel
 code executes. The comparison uses only local files and excludes versioned
 `dist-info` metadata from payload counts.
 
+Use `--compare PREVIOUS_WHEEL --show-files` to see which payload files were
+added, changed or removed in the text report. Each list shows the first 10
+paths in alphabetical order and the number omitted. Removed files keep
+their usual warning. `--json` always includes the complete lists.
+
 ## Release contracts (new in v0.3)
 
 Keep a small JSON file in your repository that describes what a release artifact
