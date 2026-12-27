@@ -333,6 +333,19 @@ def inspect_wheel(wheel: Path, report: Report) -> bool:
             if filename_name != canonical_package(dist_name):
                 raise ValueError("wheel filename distribution does not match .dist-info directory")
             verify_wheel_tags(wheel, tags)
+            # Metadata 2.4+ ships every License-File below the licenses/ directory (PEP 639).
+            metadata_version = re.fullmatch(r"(\d+)\.(\d+)", (md.get("Metadata-Version") or "").strip())
+            license_files = [path.strip() for path in dict.fromkeys(md.get_all("License-File", [])) if path.strip()]
+            if metadata_version and (int(metadata_version[1]), int(metadata_version[2])) >= (2, 4) and license_files:
+                missing = [path for path in license_files if f"{base}/licenses/{path}" not in files]
+                if missing:
+                    report.add("license files", "fail",
+                               "License-File entries missing from the licenses/ directory: " +
+                               ", ".join(missing[:10]) + (f" (+{len(missing)-10} more)" if len(missing) > 10 else ""),
+                               hint="Check the license file configuration of the build backend and build the wheel again.")
+                else:
+                    report.add("license files", "pass",
+                               f"{len(license_files)} License-File entries present in the licenses/ directory")
             entrypoint_path = f"{base}/entry_points.txt"
             if entrypoint_path in files:
                 config = configparser.ConfigParser(interpolation=None)

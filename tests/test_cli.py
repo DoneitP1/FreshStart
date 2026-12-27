@@ -104,6 +104,63 @@ class TestFreshStart(unittest.TestCase):
             target.writestr(f"{dist_dir}/RECORD", "\n".join(entries) + "\n")
         return path
 
+    def _rewrite_metadata(self, label: str, metadata_version: str, license_entries: list[str],
+                          license_files: dict[str, bytes]) -> Path:
+        """Rebuild the good wheel with other METADATA headers and license files, keeping RECORD correct."""
+        import base64
+        import hashlib
+
+        out_dir = self.root / f"lf_{label}"
+        out_dir.mkdir(exist_ok=True)
+        path = out_dir / "freshstart_demo-0.1.0-py3-none-any.whl"
+        dist_dir = "freshstart_demo-0.1.0.dist-info"
+        with zipfile.ZipFile(self.good) as source, zipfile.ZipFile(path, "w") as target:
+            members = [(name, source.read(name)) for name in source.namelist() if not name.endswith("/RECORD")]
+            members += [(f"{dist_dir}/licenses/{name}", data) for name, data in license_files.items()]
+            entries = []
+            for name, data in members:
+                if name.endswith("/METADATA"):
+                    headers = b"Metadata-Version: 2.1\nName: freshstart-demo\nVersion: 0.1.0\n"
+                    data = data.replace(headers, f"Metadata-Version: {metadata_version}\nName: freshstart-demo\nVersion: 0.1.0\n".encode()
+                                        + "".join(f"License-File: {entry}\n" for entry in license_entries).encode())
+                target.writestr(name, data)
+                digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode("ascii").rstrip("=")
+                entries.append(f"{name},sha256={digest},{len(data)}")
+            entries.append(f"{dist_dir}/RECORD,,")
+            target.writestr(f"{dist_dir}/RECORD", "\n".join(entries) + "\n")
+        return path
+
+    def test_declared_license_files_must_exist_for_metadata_2_4(self):
+        # Metadata 2.4+ must ship every License-File below .dist-info/licenses/.
+        present = self._rewrite_metadata("present", "2.4", ["LICENSE", "licenses/NOTICE.txt"],
+                                         {"LICENSE": b"MIT\n", "licenses/NOTICE.txt": b"notice\n"})
+        response = self.cli(present, "--json")
+        self.assertEqual(response.returncode, 0, response.stdout + response.stderr)
+        checks = [c for c in json.loads(response.stdout)["checks"] if c["phase"] == "license files"]
+        self.assertEqual([(c["status"], c["detail"]) for c in checks],
+                         [("pass", "2 License-File entries present in the licenses/ directory")])
+
+        # A declared file that is not in the wheel fails the inspection; the RECORD itself stays valid.
+        missing = self._rewrite_metadata("missing", "2.4", ["LICENSE", "AUTHORS"], {"AUTHORS": b"someone\n"})
+        response = self.cli(missing, "--json")
+        self.assertEqual(response.returncode, 1, response.stdout)
+        payload = json.loads(response.stdout)
+        failed = [c for c in payload["checks"] if c["phase"] == "license files"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0]["status"], "fail")
+        self.assertIn("LICENSE", failed[0]["detail"])
+        self.assertNotIn("AUTHORS", failed[0]["detail"])
+        self.assertTrue(all(c["status"] != "fail" for c in payload["checks"] if c["phase"] != "license files"))
+
+    def test_license_files_are_only_required_from_metadata_2_4(self):
+        # Older metadata carried no License-File, or kept the files elsewhere.
+        for label, version, declared in (("legacy", "2.1", ["LICENSE"]), ("undeclared", "2.4", [])):
+            with self.subTest(metadata_version=version):
+                path = self._rewrite_metadata(label, version, declared, {})
+                response = self.cli(path, "--json")
+                self.assertEqual(response.returncode, 0, response.stdout + response.stderr)
+                self.assertFalse(any(c["phase"] == "license files" for c in json.loads(response.stdout)["checks"]))
+
     def test_wheel_version_rejects_unsupported_major_and_malformed(self):
         for bad in ("99.0", "2.0", "0.9", "1", "1.0.0", "abc"):
             path = self._rewrite_wheel_version(f"bad_{bad}", bad)
