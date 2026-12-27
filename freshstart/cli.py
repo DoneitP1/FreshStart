@@ -295,9 +295,22 @@ def inspect_wheel(wheel: Path, report: Report) -> bool:
             if report.direct_references:
                 report.add("dependencies", "warn", "direct-reference dependency detected; runtime check refused")
             wheel_metadata = email.parser.Parser().parsestr(read_small(z, f"{base}/WHEEL"))
+            wheel_version = wheel_metadata.get("Wheel-Version")
             tags = wheel_metadata.get_all("Tag")
-            if not wheel_metadata.get("Wheel-Version") or not tags:
+            if not wheel_version or not tags:
                 raise ValueError("missing Wheel-Version or Tag")
+            wv_match = re.fullmatch(r"(\d+)\.(\d+)", wheel_version.strip(), re.ASCII)
+            if not wv_match:
+                raise ValueError(f"invalid Wheel-Version: {wheel_version.strip()}")
+            wv_major, wv_minor = int(wv_match.group(1)), int(wv_match.group(2))
+            if wv_major != 1:
+                raise ValueError(f"unsupported Wheel-Version: {wheel_version.strip()} (supported major version is 1)")
+            if wv_minor > 0:
+                report.add(
+                    "wheel version",
+                    "warn",
+                    f"newer minor Wheel-Version {wheel_version.strip()}; supported version is 1.0",
+                )
             records = list(csv.reader(io.StringIO(read_small(z, f"{base}/RECORD"))))
             if any(len(row) != 3 for row in records):
                 raise ValueError("invalid RECORD row")

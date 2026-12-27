@@ -61,6 +61,56 @@ class TestFreshStart(unittest.TestCase):
         self.assertEqual(response.returncode, 1)
         self.assertIn("does not match .dist-info directory", response.stdout)
 
+    def _rewrite_wheel_version(self, filename: str, wheel_version: str) -> Path:
+        import base64
+        import hashlib
+
+        out_dir = self.root / f"wv_{filename.replace('.', '_')}"
+        out_dir.mkdir(exist_ok=True)
+        path = out_dir / "freshstart_demo-0.1.0-py3-none-any.whl"
+        dist_dir = "freshstart_demo-0.1.0.dist-info"
+        with zipfile.ZipFile(self.good) as source, zipfile.ZipFile(path, "w") as target:
+            entries = []
+            for name in source.namelist():
+                if name.endswith("/RECORD"):
+                    continue
+                data = source.read(name)
+                if name.endswith("/WHEEL"):
+                    data = data.replace(b"Wheel-Version: 1.0", f"Wheel-Version: {wheel_version}".encode("utf-8"))
+                target.writestr(name, data)
+                digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode("ascii").rstrip("=")
+                entries.append(f"{name},sha256={digest},{len(data)}")
+            entries.append(f"{dist_dir}/RECORD,,")
+            target.writestr(f"{dist_dir}/RECORD", "\n".join(entries) + "\n")
+        return path
+
+    def test_wheel_version_rejects_unsupported_major_and_malformed(self):
+        for bad in ("99.0", "2.0", "0.9", "1", "1.0.0", "abc"):
+            path = self._rewrite_wheel_version(f"bad_{bad}", bad)
+            response = self.cli(path, "--json")
+            self.assertEqual(response.returncode, 1, f"expected failure for Wheel-Version {bad!r}: {response.stdout}")
+            payload = json.loads(response.stdout)
+            archive = next(c for c in payload["checks"] if c["phase"] == "archive")
+            self.assertEqual(archive["status"], "fail")
+            self.assertIn("Wheel-Version", archive["detail"])
+
+    def test_wheel_version_warns_on_newer_minor_and_accepts_1_0(self):
+        # 1.0 passes with no wheel-version warning
+        ok_resp = self.cli(self.good, "--json")
+        self.assertEqual(ok_resp.returncode, 0, ok_resp.stdout)
+        ok_payload = json.loads(ok_resp.stdout)
+        self.assertFalse(any(c["phase"] == "wheel version" for c in ok_payload["checks"]))
+
+        # 1.1 passes statically with a warning
+        minor_path = self._rewrite_wheel_version("minor_1_1", "1.1")
+        minor_resp = self.cli(minor_path, "--json")
+        self.assertEqual(minor_resp.returncode, 0, minor_resp.stdout)
+        minor_payload = json.loads(minor_resp.stdout)
+        warn_checks = [c for c in minor_payload["checks"] if c["phase"] == "wheel version"]
+        self.assertEqual(len(warn_checks), 1)
+        self.assertEqual(warn_checks[0]["status"], "warn")
+        self.assertIn("1.1", warn_checks[0]["detail"])
+
     def test_run_requires_explicit_permission(self):
         response = self.cli(self.good, "--import", "freshstart_demo")
         self.assertEqual(response.returncode, 2)
