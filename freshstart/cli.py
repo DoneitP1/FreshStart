@@ -486,10 +486,51 @@ def runtime_check(wheel, report, args):
                         consumer, environment, args.timeout)
 
 
+def inspect_artifact(wheel: Path, report: Report, contract, contract_name: str | None) -> bool:
+    """Run the shared static inspection and optional contract validation."""
+    report.contract = contract_name
+    if not inspect_wheel(wheel, report):
+        return False
+    if contract:
+        for result in evaluate(contract, package=report.package, version=report.version,
+                               paths=report.archive_paths, entrypoints=report.entrypoints,
+                               size_bytes=report.size_bytes, uncompressed_bytes=report.uncompressed_bytes):
+            report.add(result.phase, "pass" if result.passed else "fail", result.detail, hint=result.hint)
+    return True
+
+
+def inspect_batch(wheels: list[Path], contract, contract_name: str | None, json_output: bool) -> int:
+    """Inspect sorted local wheel files without entering the runtime path."""
+    results = []
+    for wheel in wheels:
+        report = Report(wheel.name, "inspect")
+        inspect_artifact(wheel, report, contract, contract_name)
+        report.add("runtime", "skip", "batch inspection only; package execution not attempted")
+        results.append(report.data())
+        if not json_output:
+            print(f"FreshStart · {report.artifact} [inspect]")
+            for check in report.checks:
+                print(f"{check.status.upper():4}  {check.phase}: {check.detail}")
+                if check.hint:
+                    print(f"      Next: {check.hint}")
+            print("PASS" if report.passed else "FAIL")
+    passed = sum(result["passed"] for result in results)
+    summary = {"total": len(results), "passed": passed, "failed": len(results) - passed}
+    if json_output:
+        print(json.dumps({"schema_version": 3, "mode": "batch", "summary": summary,
+                          "results": results, "passed": summary["failed"] == 0},
+                         indent=2, ensure_ascii=False))
+    else:
+        print(f"Batch: {passed}/{len(results)} passed; {summary['failed']} failed")
+    return 1 if summary["failed"] else 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="freshstart", description=__doc__)
     parser.add_argument("--version", action="version", version=__version__)
-    parser.add_argument("wheel", type=Path, help="local .whl file; not an URL or source directory")
+    parser.add_argument("wheel", type=Path, nargs="?", help="local .whl file; not an URL or source directory")
+    parser.add_argument("--batch", type=Path, metavar="DIR",
+                        help="statically inspect every regular .whl file directly in a local directory")
     parser.add_argument("--contract", type=Path, metavar="JSON", help="verify a local release contract without executing package code")
     parser.add_argument("--compare", type=Path, metavar="PREVIOUS_WHEEL", help="compare payload with a previous local wheel")
     parser.add_argument("--fail-on-removed-entrypoints", action="store_true", help="fail if comparison finds removed console scripts")
@@ -499,11 +540,32 @@ def main(argv=None) -> int:
     parser.add_argument("--entrypoint", dest="entrypoints", action="append", default=[], metavar="NAME",
                         help="run installed CLI with --help; repeatable")
     parser.add_argument("--wheelhouse", type=Path, help="local wheel directory for dependencies (no package index)")
-    parser.add_argument("--timeout", type=int, default=90, help="seconds per subprocess (default 90)")
+    parser.add_argument("--timeout", type=int, help="seconds per subprocess (default 90)")
     parser.add_argument("--json", action="store_true", help="emit JSON instead of human-readable output")
     args = parser.parse_args(argv)
-    if args.wheel.suffix != ".whl" or not args.wheel.is_file():
+    if (args.wheel is None) == (args.batch is None):
+        parser.error("provide exactly one existing .whl file or --batch DIR")
+    batch_wheels = []
+    if args.batch is not None:
+        if (args.run or args.imports or args.entrypoints or args.wheelhouse or args.compare
+                or args.fail_on_removed_entrypoints or args.timeout is not None):
+            parser.error("--batch is static only; runtime and comparison options are not supported")
+        if not args.batch.is_dir():
+            parser.error("--batch requires an existing local directory")
+        try:
+            candidates = sorted((p for p in args.batch.iterdir() if p.suffix == ".whl"),
+                                key=lambda p: p.name)
+            if any(p.is_symlink() for p in candidates):
+                parser.error("--batch does not accept symbolic links to wheel files")
+            batch_wheels = [p for p in candidates if p.is_file()]
+        except OSError as error:
+            parser.error(f"cannot list batch directory: {error}")
+        if not batch_wheels:
+            parser.error("--batch directory contains no regular .whl files")
+    elif args.wheel.suffix != ".whl" or not args.wheel.is_file():
         parser.error("provide an existing .whl file")
+    if args.timeout is None:
+        args.timeout = 90
     if args.compare and (args.compare.suffix != ".whl" or not args.compare.is_file()):
         parser.error("--compare requires an existing .whl file")
     if args.fail_on_removed_entrypoints and not args.compare:
@@ -528,16 +590,12 @@ def main(argv=None) -> int:
             contract = load_contract(args.contract)
         except (OSError, ValueError, UnicodeError, RecursionError) as error:
             parser.error(f"invalid release contract: {error}")
+    contract_name = args.contract.name if args.contract else None
+    if args.batch is not None:
+        return inspect_batch(batch_wheels, contract, contract_name, args.json)
     wheel = args.wheel.resolve()
     report = Report(wheel.name, "consumer" if args.run else "inspect")
-    if args.contract:
-        report.contract = args.contract.name
-    if inspect_wheel(wheel, report):
-        if contract:
-            for result in evaluate(contract, package=report.package, version=report.version,
-                                   paths=report.archive_paths, entrypoints=report.entrypoints,
-                                   size_bytes=report.size_bytes, uncompressed_bytes=report.uncompressed_bytes):
-                report.add(result.phase, "pass" if result.passed else "fail", result.detail, hint=result.hint)
+    if inspect_artifact(wheel, report, contract, contract_name):
         if args.compare:
             previous = Report(args.compare.name, "inspect")
             inspect_wheel(args.compare.resolve(), previous)
