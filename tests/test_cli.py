@@ -241,6 +241,43 @@ class TestFreshStart(unittest.TestCase):
         self.assertEqual(report["comparison"]["removed_entrypoints"], ["freshstart-demo"])
         self.assertEqual(report["checks"][-1]["status"], "skip")
 
+    def test_compare_show_files_limits_text_and_preserves_json(self):
+        added = [f"synth/new_{i:02}.txt" for i in range(12)]
+        previous = self._build_synthetic_wheel(
+            "synth-1.0-py3-none-any.whl", "1.0",
+            payload={"synth/old.txt": b"removed", "synth/data.txt": b"before"},
+        )
+        current = self._build_synthetic_wheel(
+            "synth-2.0-py3-none-any.whl", "2.0",
+            payload={"synth/data.txt": b"after", **dict.fromkeys(reversed(added), b"new")},
+        )
+        args = (current, "--compare", previous)
+        default = self.cli(*args)
+        self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertIn("removed files: synth/old.txt", default.stdout)
+        self.assertNotIn(added[0], default.stdout)
+        self.assertNotIn("synth/data.txt", default.stdout)
+
+        human = self.cli(*args, "--show-files")
+        self.assertEqual(human.returncode, 0, human.stderr)
+        self.assertIn("added files: " + ", ".join(added[:10]) + " (+2 more)", human.stdout)
+        self.assertNotIn(added[10], human.stdout)
+        self.assertEqual(human.stdout.count("removed files: synth/old.txt"), 1)
+        self.assertIn("changed files: synth/data.txt", human.stdout)
+
+        response = self.cli(*args, "--show-files", "--json")
+        self.assertEqual(response.returncode, 0, response.stderr)
+        report = json.loads(response.stdout)
+        self.assertEqual(report["mode"], "inspect")
+        self.assertEqual(report["comparison"]["added_files"], added)
+        self.assertEqual(report["comparison"]["removed_files"], ["synth/old.txt"])
+        self.assertEqual(report["comparison"]["changed_files"], ["synth/data.txt"])
+
+    def test_show_files_requires_compare(self):
+        response = self.cli(self.good, "--show-files")
+        self.assertEqual(response.returncode, 2)
+        self.assertIn("--show-files requires --compare", response.stderr)
+
     def test_compare_metadata_only_target_change(self):
         candidate = demo.make_wheel(self.root, version="0.3.0", target="freshstart_demo.core:greet")
         args = (candidate, "--compare", self.good, "--fail-on-removed-entrypoints")
@@ -383,7 +420,7 @@ class TestFreshStart(unittest.TestCase):
         self.assertIn("missing RECORD", response.stdout)
 
 
-    def _build_synthetic_wheel(self, filename, version, metadata_extra="", *, tags=("py3-none-any",)):
+    def _build_synthetic_wheel(self, filename, version, metadata_extra="", *, tags=("py3-none-any",), payload=None):
         import base64, hashlib
         path = self.root / filename
         dist = f"synth-{version}.dist-info"
@@ -397,6 +434,8 @@ class TestFreshStart(unittest.TestCase):
                 + "".join(f"Tag: {tag}\n" for tag in tags)
             ).encode("utf-8"),
         }
+        if payload:
+            files.update(payload)
         record_lines = []
         for name, data in files.items():
             digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")

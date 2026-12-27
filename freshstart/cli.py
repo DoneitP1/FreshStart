@@ -179,6 +179,12 @@ def verify_wheel_tags(wheel: Path, tags: list[str]) -> None:
         raise ValueError("wheel filename compatibility tags do not match WHEEL Tag headers")
 
 
+def file_summary(paths: list[str]) -> str:
+    shown = paths[:10]
+    remaining = len(paths) - len(shown)
+    return ", ".join(shown) + (f" (+{remaining} more)" if remaining else "")
+
+
 def compare_releases(previous: Report, current: Report, strict: bool):
     if not previous.passed:
         current.add("compare", "fail", "previous wheel failed its own archive verification")
@@ -221,8 +227,7 @@ def compare_releases(previous: Report, current: Report, strict: bool):
     current.add("compare", "pass", f"{previous.version} -> {current.version}: "
                 f"{len(added)} added, {len(removed)} removed, {len(changed)} changed payload files")
     if removed:
-        current.add("removed files", "warn", ", ".join(removed[:10]) +
-                    (f" (+{len(removed)-10} more)" if len(removed) > 10 else ""))
+        current.add("removed files", "warn", file_summary(removed))
     for change in changed_entrypoints:
         current.add("changed entrypoint", "warn",
                     f"{change['name']}: {change['previous_target']} -> {change['current_target']}")
@@ -546,6 +551,7 @@ def main(argv=None) -> int:
                         help="statically inspect every regular .whl file directly in a local directory")
     parser.add_argument("--contract", type=Path, metavar="JSON", help="verify a local release contract without executing package code")
     parser.add_argument("--compare", type=Path, metavar="PREVIOUS_WHEEL", help="compare payload with a previous local wheel")
+    parser.add_argument("--show-files", action="store_true", help="list up to 10 paths per change type in --compare text output")
     parser.add_argument("--fail-on-removed-entrypoints", action="store_true", help="fail if comparison finds removed console scripts")
     parser.add_argument("--run", action="store_true", help="execute TRUSTED wheel in a temporary venv; not sandboxed")
     parser.add_argument("--import", dest="imports", action="append", default=[], metavar="MODULE",
@@ -583,6 +589,8 @@ def main(argv=None) -> int:
         parser.error("--compare requires an existing .whl file")
     if args.fail_on_removed_entrypoints and not args.compare:
         parser.error("--fail-on-removed-entrypoints requires --compare")
+    if args.show_files and not args.compare:
+        parser.error("--show-files requires --compare")
     if not 1 <= args.timeout <= 3600:
         parser.error("--timeout must be between 1 and 3600 seconds")
     if (args.imports or args.entrypoints or args.wheelhouse) and not args.run:
@@ -630,6 +638,12 @@ def main(argv=None) -> int:
         for check in report.checks:
             label = check.status.upper()
             print(f"{label:4}  {check.phase}: {check.detail}")
+            if args.show_files and check.phase == "compare" and report.comparison:
+                # Removed files already have their own warning.
+                for kind in ("added", "changed"):
+                    paths = report.comparison[f"{kind}_files"]
+                    if paths:
+                        print(f"      {kind} files: {file_summary(paths)}")
             if check.hint:
                 print(f"      Next: {check.hint}")
         print("PASS" if report.passed else "FAIL")
