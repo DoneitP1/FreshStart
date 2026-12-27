@@ -162,6 +162,39 @@ python -m freshstart demo/dist/freshstart_demo-0.1.0-py3-none-any.whl --contract
 python -m freshstart demo/dist/freshstart_demo-0.2.0-py3-none-any.whl --contract demo/release-contract.json
 ```
 
+### Validate contracts in your editor
+
+Use the [release contract schema](schemas/release-contract.schema.json) for
+field completion and inline diagnostics. For example, from a checkout, add
+this association to `.vscode/settings.json` (or merge it into `json.schemas`):
+
+```json
+{
+  "json.schemas": [
+    {
+      "fileMatch": ["/release-contract.json", "/demo/release-contract.json"],
+      "url": "./schemas/release-contract.schema.json"
+    }
+  ]
+}
+```
+
+For another project, copy the schema locally and adjust those paths. Associate
+the file **outside** the contract: putting `"$schema"` in the contract itself
+would add an unknown key. All validation rules are in the schema file; there
+are no remote schema references to resolve for the contract fields.
+
+For example, `{"required_files": ["pkg/*.json"], "max_size_bytes": 1024}` is a
+valid contract. `{"required_files": ["../pkg/*.json"], "max_size_bytes": "1024"}`
+is not: file globs must be archive-relative without a `..` component, and the
+limit must be an integer, not a quoted string.
+
+Editor validation checks the parsed JSON, not the source bytes or the wheel.
+The CLI also enforces the 64 KiB UTF-8 input limit, rejects repeated object
+keys, and requires integer JSON literals for byte limits (`1.0` and `1e3`
+are not accepted). A structurally valid contract can still fail if its package
+name, globs, entry points or size budgets do not match the actual wheel.
+
 ## What it checks
 
 - Static wheel structure, metadata and RECORD path coverage.
@@ -231,6 +264,10 @@ Use representative import/CLI checks for your own distribution.
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+The optional schema parity test uses a Draft 2020-12 validator. To include it
+in a development environment, install `jsonschema>=4.18,<5` there before
+running the suite; the CLI does not depend on it.
 
 This version targets Python wheels only. Not yet implemented: source-package
 building, npm, container builds, Windows integration verification, package
