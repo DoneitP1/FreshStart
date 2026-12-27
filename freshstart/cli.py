@@ -546,11 +546,11 @@ def main(argv=None) -> int:
                 for check in previous.checks:
                     if check.status == "fail":
                         report.add("previous archive", "fail", check.detail)
-        if args.run and report.passed:
-            runtime_check(wheel, report, args)
-        elif args.run:
-            report.add("runtime", "skip", "static release checks failed; package execution not attempted")
-    if not args.run:
+    if args.run and report.passed:
+        runtime_check(wheel, report, args)
+    elif args.run:
+        report.add("runtime", "skip", "static release checks failed; package execution not attempted")
+    else:
         report.add("runtime", "skip", "inspection only; pass --run and a smoke check to execute trusted code")
     if args.json:
         print(json.dumps(report.data(), indent=2, ensure_ascii=False))

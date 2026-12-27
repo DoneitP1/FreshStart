@@ -48,6 +48,26 @@ class TestFreshStart(unittest.TestCase):
         self.assertEqual(archive["status"], "fail")
         self.assertIn("METADATA Name", archive["detail"])
 
+    def test_invalid_wheel_records_skipped_runtime(self):
+        renamed = self.good.rename(self.root / "different_project-0.1.0-py3-none-any.whl")
+        malformed = self.root / "malformed-0.1.0-py3-none-any.whl"
+        malformed.write_bytes(b"not a zip archive")
+        for path, expected_error in ((renamed, "METADATA Name"),
+                                     (malformed, "File is not a zip file")):
+            with self.subTest(path=path.name):
+                response = self.cli(path, "--run", "--import", "freshstart_demo", "--json")
+                self.assertEqual(response.returncode, 1, response.stderr)
+                report = json.loads(response.stdout)
+                self.assertEqual(report["mode"], "consumer")
+                checks = {c["phase"]: c for c in report["checks"]}
+                self.assertEqual(checks["archive"]["status"], "fail")
+                self.assertIn(expected_error, checks["archive"]["detail"])
+                self.assertIn("runtime", checks)
+                self.assertEqual(checks["runtime"]["status"], "skip")
+                self.assertIn("package execution not attempted", checks["runtime"]["detail"])
+                self.assertNotIn("venv", checks)
+                self.assertNotIn("install", checks)
+
     def test_mismatched_dist_info_directory(self):
         path = self.root / "freshstart_demo-0.1.0-1-py3-none-any.whl"
         old, new = "freshstart_demo-0.1.0.dist-info", "other-0.1.0.dist-info"
