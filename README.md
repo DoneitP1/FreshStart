@@ -84,6 +84,20 @@ python -m freshstart dist/my_package-1.0.0-py3-none-any.whl \
   --run --import my_package --wheelhouse ./dependency-wheels --json
 ```
 
+Console scripts are tested with `--help` by default. When a command needs
+different arguments, provide a JSON array for its named `--entrypoint`:
+
+```bash
+python -m freshstart dist/my_package-1.0.0-py3-none-any.whl \
+  --run --entrypoint my-tool --entrypoint-args my-tool '["--version"]'
+```
+
+Each array item is passed as one argument directly to the command, without
+a shell splitting or expanding it. Use `[]` to run with no arguments.
+Repeat `--entrypoint-args NAME JSON` for different selected entrypoints;
+it requires explicit `--run` and a matching `--entrypoint`. Use shell-appropriate
+quoting for the JSON array.
+
 To install the CLI itself locally:
 ```bash
 python -m pip install .
@@ -232,7 +246,7 @@ empty input. All wheels are checked even when one fails.
 - A fresh virtual environment with a temporary HOME and no user site packages.
 - Installation from the exact local wheel, with pip's package index disabled.
 - `pip check` for dependency conflicts/missing requirements.
-- Explicit module imports and CLI `--help` checks.
+- Explicit module imports and CLI smoke checks (default `--help` or supplied arguments).
 - Exit status, bounded failure output, per-step timeout and JSON reporting.
 
 No source checkout is added to the consumer's import path. The inspected wheel

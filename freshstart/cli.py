@@ -451,7 +451,7 @@ def failure_hint(phase: str, output: str) -> str:
     if ("ModuleNotFoundError" in output or "ImportError" in output) and phase.startswith(("import ", "entrypoint ")):
         return "Check whether the missing module ships in the wheel or is declared as a runtime dependency."
     if phase.startswith("entrypoint "):
-        return "Check console_scripts targets and whether --help works in a fresh installation."
+        return "Check console_scripts targets and whether the requested arguments work in a fresh installation."
     return "Review this checkpoint's failure output; the cause may be in package code."
 
 
@@ -545,7 +545,7 @@ def runtime_check(wheel, report, args):
             if not entrypoint.is_file():
                 report.add(f"entrypoint {name}", "fail", "installed entrypoint missing")
             else:
-                execute(report, f"entrypoint {name}", [entrypoint, "--help"],
+                execute(report, f"entrypoint {name}", [entrypoint, *args.entrypoint_args.get(name, ["--help"])],
                         consumer, environment, args.timeout)
 
 
@@ -602,7 +602,10 @@ def main(argv=None) -> int:
     parser.add_argument("--import", dest="imports", action="append", default=[], metavar="MODULE",
                         help="explicit smoke import; repeatable")
     parser.add_argument("--entrypoint", dest="entrypoints", action="append", default=[], metavar="NAME",
-                        help="run installed CLI with --help; repeatable")
+                        help="run installed CLI with --help by default; repeatable")
+    parser.add_argument("--entrypoint-args", action="append", nargs=2, default=[],
+                        metavar=("NAME", "JSON"),
+                        help="use a JSON argument array for a named --entrypoint instead of --help")
     parser.add_argument("--wheelhouse", type=Path, help="local wheel directory for dependencies (no package index)")
     parser.add_argument("--timeout", type=int, help="seconds per subprocess (default 90)")
     parser.add_argument("--json", action="store_true", help="emit JSON instead of human-readable output")
@@ -611,7 +614,7 @@ def main(argv=None) -> int:
         parser.error("provide exactly one existing .whl file or --batch DIR")
     batch_wheels = []
     if args.batch is not None:
-        if (args.run or args.imports or args.entrypoints or args.wheelhouse or args.compare
+        if (args.run or args.imports or args.entrypoints or args.entrypoint_args or args.wheelhouse or args.compare
                 or args.fail_on_removed_entrypoints or args.timeout is not None):
             parser.error("--batch is static only; runtime and comparison options are not supported")
         if not args.batch.is_dir():
@@ -638,7 +641,7 @@ def main(argv=None) -> int:
         parser.error("--show-files requires --compare")
     if not 1 <= args.timeout <= 3600:
         parser.error("--timeout must be between 1 and 3600 seconds")
-    if (args.imports or args.entrypoints or args.wheelhouse) and not args.run:
+    if (args.imports or args.entrypoints or args.entrypoint_args or args.wheelhouse) and not args.run:
         parser.error("runtime options require explicit --run")
     if args.run and not (args.imports or args.entrypoints):
         parser.error("--run requires at least one --import or --entrypoint")
@@ -646,6 +649,26 @@ def main(argv=None) -> int:
         parser.error("invalid import name")
     if any(not ENTRYPOINT_NAME.fullmatch(name) or name in {".", ".."} for name in args.entrypoints):
         parser.error("invalid entrypoint name")
+    entrypoint_args = {}
+    for name, encoded in args.entrypoint_args:
+        if name not in args.entrypoints:
+            parser.error("--entrypoint-args requires matching --entrypoint")
+        if name in entrypoint_args:
+            parser.error("duplicate --entrypoint-args for the same entrypoint")
+        invalid = "--entrypoint-args expects a JSON array of argument strings (no NUL or invalid Unicode)"
+        try:
+            values = json.loads(encoded)
+        except (ValueError, RecursionError):
+            parser.error(invalid)
+        if not isinstance(values, list) or any(not isinstance(value, str) or "\0" in value for value in values):
+            parser.error(invalid)
+        try:
+            for value in values:
+                value.encode("utf-8")
+        except UnicodeError:
+            parser.error(invalid)
+        entrypoint_args[name] = values
+    args.entrypoint_args = entrypoint_args
     if args.wheelhouse:
         if not args.wheelhouse.is_dir():
             parser.error("--wheelhouse must be an existing directory")

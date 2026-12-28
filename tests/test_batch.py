@@ -104,6 +104,7 @@ class BatchTests(unittest.TestCase):
             ("--batch", self.root, "--run", "--import", "freshstart_demo"),
             ("--batch", self.root, "--import", "freshstart_demo"),
             ("--batch", self.root, "--entrypoint", "freshstart-demo"),
+            ("--batch", self.root, "--entrypoint-args", "freshstart-demo", '["--version"]'),
             ("--batch", self.root, "--wheelhouse", self.root),
             ("--batch", self.root, "--compare", self.good),
             ("--batch", self.root, "--fail-on-removed-entrypoints"),
