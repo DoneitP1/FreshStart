@@ -318,6 +318,55 @@ class TestFreshStart(unittest.TestCase):
         self.assertEqual(response.returncode, 0, response.stdout + response.stderr)
         self.assertIn("entrypoint freshstart-demo: exit 0", response.stdout)
 
+    def test_console_script_receives_custom_argument_vector(self):
+        wheel = demo.make_wheel(
+            self.root, version="0.3.0",
+            command_source=(
+                b"\ndef main():\n    import sys\n"
+                b"    if sys.argv[1:] != ['--version', 'two words', '; $HOME', '']:\n"
+                b"        raise SystemExit(17)\n"
+            ),
+        )
+        custom = self.cli(
+            wheel, "--run", "--entrypoint", "freshstart-demo",
+            "--entrypoint-args", "freshstart-demo",
+            json.dumps(["--version", "two words", "; $HOME", ""]), "--json",
+        )
+        self.assertEqual(custom.returncode, 0, custom.stdout + custom.stderr)
+        checks = {c["phase"]: c for c in json.loads(custom.stdout)["checks"]}
+        self.assertEqual(checks["entrypoint freshstart-demo"]["status"], "pass")
+        default = self.cli(wheel, "--run", "--entrypoint", "freshstart-demo", "--json")
+        self.assertEqual(default.returncode, 1, default.stdout + default.stderr)
+        checks = {c["phase"]: c for c in json.loads(default.stdout)["checks"]}
+        self.assertIn("exit 17", checks["entrypoint freshstart-demo"]["detail"])
+
+    def test_entrypoint_args_require_runtime_opt_in(self):
+        response = self.cli(
+            self.good, "--entrypoint-args", "freshstart-demo", '["--version"]',
+        )
+        self.assertEqual(response.returncode, 2)
+        self.assertIn("require explicit --run", response.stderr)
+
+    def test_entrypoint_args_validate_before_execution(self):
+        cases = [
+            (("other", "[]"), "requires matching --entrypoint"),
+            (("freshstart-demo", "{"), "JSON array of argument strings"),
+            (("freshstart-demo", '"--version"'), "JSON array of argument strings"),
+            (("freshstart-demo", "[1]"), "JSON array of argument strings"),
+            (("freshstart-demo", '["\\u0000"]'), "JSON array of argument strings"),
+            (("freshstart-demo", '["\\ud800"]'), "JSON array of argument strings"),
+            (("freshstart-demo", "[]", "--entrypoint-args", "freshstart-demo", "[]"),
+             "duplicate --entrypoint-args"),
+        ]
+        for extra, reason in cases:
+            with self.subTest(extra=extra):
+                response = self.cli(
+                    self.good, "--run", "--entrypoint", "freshstart-demo",
+                    "--entrypoint-args", *extra,
+                )
+                self.assertEqual(response.returncode, 2)
+                self.assertIn(reason, response.stderr)
+
     def test_undeclared_entrypoint_rejected(self):
         response = self.cli(self.good, "--run", "--entrypoint", "python", "--json")
         self.assertEqual(response.returncode, 1)
