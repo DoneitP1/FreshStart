@@ -420,10 +420,10 @@ class TestFreshStart(unittest.TestCase):
         self.assertIn("missing RECORD", response.stdout)
 
 
-    def _build_synthetic_wheel(self, filename, version, metadata_extra="", *, tags=("py3-none-any",), payload=None):
+    def _build_synthetic_wheel(self, filename, version, metadata_extra="", *, tags=("py3-none-any",), payload=None, dist_version=None):
         import base64, hashlib
         path = self.root / filename
-        dist = f"synth-{version}.dist-info"
+        dist = f"synth-{version if dist_version is None else dist_version}.dist-info"
         files = {
             "synth/__init__.py": b"VALUE = 1\n",
             f"{dist}/METADATA": (
@@ -446,6 +446,47 @@ class TestFreshStart(unittest.TestCase):
                 z.writestr(name, data)
             z.writestr(f"{dist}/RECORD", "\n".join(record_lines) + "\n")
         return path
+
+    def test_distribution_version_equivalence(self):
+        cases = [
+            ("0.1.0", "0.1.0", "0.1.0", "1-"),
+            ("1.0rc1", "1.0-RC1", "1.0_rc1", "2b-"),
+            ("1.0a0", "v01.0-alpha", "1.0.0a", ""),
+            ("1.0.post1.dev0", "1.0-1.dev", "1.0_rev_01.dev0", ""),
+            ("1!2.0+abc.1", "01!2.0.0+ABC-01", "1!2.0+abc_1", ""),
+            ("2.0", "0!2.0.0", "2.0.0", ""),
+        ]
+        for filename_version, metadata, dist, build in cases:
+            with self.subTest(filename=filename_version, metadata=metadata, dist=dist):
+                path = self._build_synthetic_wheel(
+                    f"synth-{filename_version}-{build}py3-none-any.whl", metadata,
+                    dist_version=dist,
+                )
+                response = self.cli(path, "--json")
+                self.assertEqual(response.returncode, 0, response.stdout + response.stderr)
+
+    def test_distribution_version_mismatch_rejected_statically(self):
+        cases = [
+            ("9.9.0", "0.1.0", "0.1.0", "METADATA Version"),
+            ("0.1.0", "0.1.0", "0.2.0", ".dist-info directory"),
+            ("0.1.0_rc1", "0.1.0+RC1", "0.1.0_rc1", "METADATA Version"),
+            ("0.1.0+rc1", "0.1.0+RC1", "0.1.0_rc1", ".dist-info directory"),
+            ("1!2.0", "12.0", "1!2.0", "METADATA Version"),
+            ("1.0+local", "1.0", "1.0+local", "METADATA Version"),
+            ("1.0.post0", "1.0", "1.0.post0", "METADATA Version"),
+            ("1.0", "not_a_version", "1.0", "invalid distribution version"),
+        ]
+        for filename_version, metadata, dist, diagnostic in cases:
+            with self.subTest(filename=filename_version, metadata=metadata, dist=dist):
+                path = self._build_synthetic_wheel(
+                    f"synth-{filename_version}-py3-none-any.whl", metadata,
+                    dist_version=dist,
+                )
+                response = self.cli(path, "--json")
+                self.assertEqual(response.returncode, 1, response.stdout + response.stderr)
+                archive = next(c for c in json.loads(response.stdout)["checks"] if c["phase"] == "archive")
+                self.assertEqual(archive["status"], "fail")
+                self.assertIn(diagnostic, archive["detail"])
 
     def test_wheel_tags_match_as_sets(self):
         cases = [

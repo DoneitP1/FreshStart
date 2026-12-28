@@ -153,6 +153,46 @@ def canonical_package(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+def canonical_wheel_version(version: str) -> str:
+    """Return a PEP 440 equality key without adding a runtime dependency."""
+    # The wheel specification uses PEP 440 normalization, not generic escaping.
+    # In particular, an epoch (!) or local version (+) is semantically significant.
+    match = re.fullmatch(
+        r"v?(?:(?P<epoch>[0-9]+)!)?(?P<release>[0-9]+(?:\.[0-9]+)*)"
+        r"(?:[-_.]?(?P<pre>alpha|beta|preview|pre|rc|a|b|c)[-_.]?(?P<pre_n>[0-9]+)?)?"
+        r"(?:-(?P<implicit_post>[0-9]+)|[-_.]?(?P<post>post|rev|r)[-_.]?(?P<post_n>[0-9]+)?)?"
+        r"(?:[-_.]?(?P<dev>dev)[-_.]?(?P<dev_n>[0-9]+)?)?"
+        r"(?:\+(?P<local>[a-z0-9]+(?:[-_.][a-z0-9]+)*))?",
+        version.strip(), flags=re.ASCII | re.IGNORECASE,
+    )
+    if match is None:
+        raise ValueError("invalid distribution version (expected PEP 440)")
+
+    def number(value: str | None) -> str:
+        return (value or "0").lstrip("0") or "0"
+
+    # Release segments compare with trailing zero padding (1.0 == 1.0.0).
+    release = [number(part) for part in match["release"].split(".")]
+    while len(release) > 1 and release[-1] == "0":
+        release.pop()
+    result = ".".join(release)
+    epoch = number(match["epoch"])
+    if epoch != "0":
+        result = epoch + "!" + result
+    if match["pre"]:
+        pre = match["pre"].lower()
+        pre = {"alpha": "a", "beta": "b", "c": "rc", "pre": "rc", "preview": "rc"}.get(pre, pre)
+        result += pre + number(match["pre_n"])
+    if match["implicit_post"] or match["post"]:
+        result += ".post" + number(match["implicit_post"] or match["post_n"])
+    if match["dev"]:
+        result += ".dev" + number(match["dev_n"])
+    if match["local"]:
+        segments = re.split(r"[-_.]", match["local"].lower())
+        result += "+" + ".".join(number(part) if part.isdecimal() else part for part in segments)
+    return result
+
+
 def verify_wheel_tags(wheel: Path, tags: list[str]) -> None:
     """Compare the filename's compressed tag set with the expanded WHEEL headers."""
     fields = wheel.stem.split("-")
@@ -332,12 +372,17 @@ def inspect_wheel(wheel: Path, report: Report) -> bool:
                 raise ValueError(f"{len(unrecorded)} files missing from RECORD")
             verify_record(z, records, base, report)
             filename_name = canonical_package(wheel.name.partition("-")[0])
-            dist_name = base.removesuffix(".dist-info").rpartition("-")[0]
+            dist_name, _, dist_version = base.removesuffix(".dist-info").rpartition("-")
             if filename_name != canonical_package(report.package):
                 raise ValueError("wheel filename distribution does not match METADATA Name")
             if filename_name != canonical_package(dist_name):
                 raise ValueError("wheel filename distribution does not match .dist-info directory")
             verify_wheel_tags(wheel, tags)
+            filename_version = canonical_wheel_version(wheel.stem.split("-")[1])
+            if filename_version != canonical_wheel_version(report.version):
+                raise ValueError("wheel filename version does not match METADATA Version")
+            if filename_version != canonical_wheel_version(dist_version):
+                raise ValueError("wheel filename version does not match .dist-info directory")
             # Metadata 2.4+ ships every License-File below the licenses/ directory (PEP 639).
             metadata_version = re.fullmatch(r"(\d+)\.(\d+)", (md.get("Metadata-Version") or "").strip())
             license_files = [path.strip() for path in dict.fromkeys(md.get_all("License-File", [])) if path.strip()]
