@@ -111,6 +111,11 @@ The two wheels must declare the same distribution. No previous-release wheel
 code executes. The comparison uses only local files and excludes versioned
 `dist-info` metadata from payload counts.
 
+Use `--compare PREVIOUS_WHEEL --show-files` to see which payload files were
+added, changed or removed in the text report. Each list shows the first 10
+paths in alphabetical order and the number omitted. Removed files keep
+their usual warning. `--json` always includes the complete lists.
+
 ## Release contracts (new in v0.3)
 
 Keep a small JSON file in your repository that describes what a release artifact
@@ -161,6 +166,59 @@ python demo/make_wheels.py
 python -m freshstart demo/dist/freshstart_demo-0.1.0-py3-none-any.whl --contract demo/release-contract.json
 python -m freshstart demo/dist/freshstart_demo-0.2.0-py3-none-any.whl --contract demo/release-contract.json
 ```
+
+### Validate contracts in your editor
+
+Use the [release contract schema](schemas/release-contract.schema.json) for
+field completion and inline diagnostics. For example, from a checkout, add
+this association to `.vscode/settings.json` (or merge it into `json.schemas`):
+
+```json
+{
+  "json.schemas": [
+    {
+      "fileMatch": ["/release-contract.json", "/demo/release-contract.json"],
+      "url": "./schemas/release-contract.schema.json"
+    }
+  ]
+}
+```
+
+For another project, copy the schema locally and adjust those paths. Associate
+the file **outside** the contract: putting `"$schema"` in the contract itself
+would add an unknown key. All validation rules are in the schema file; there
+are no remote schema references to resolve for the contract fields.
+
+For example, `{"required_files": ["pkg/*.json"], "max_size_bytes": 1024}` is a
+valid contract. `{"required_files": ["../pkg/*.json"], "max_size_bytes": "1024"}`
+is not: file globs must be archive-relative without a `..` component, and the
+limit must be an integer, not a quoted string.
+
+Editor validation checks the parsed JSON, not the source bytes or the wheel.
+The CLI also enforces the 64 KiB UTF-8 input limit, rejects repeated object
+keys, and requires integer JSON literals for byte limits (`1.0` and `1e3`
+are not accepted). A structurally valid contract can still fail if its package
+name, globs, entry points or size budgets do not match the actual wheel.
+
+### Inspect a whole release directory
+
+When a release produces several platform wheels, check them together without
+installing or executing any package:
+
+```bash
+python -m freshstart --batch dist/
+python -m freshstart --batch dist/ --contract release-contract.json --json
+```
+
+Batch mode inspects regular `.whl` files directly in the selected local directory,
+in filename order. It ignores other files and nested directories, refuses wheel
+symlinks, and applies the same optional contract to each wheel. It does **not**
+support runtime smoke checks or release comparisons.
+
+The JSON report has `mode: "batch"`, a `summary` with `total`, `passed`, and
+`failed` counts, and a `results` array of ordinary per-wheel static reports.
+Exit status is 0 if all wheels pass, 1 if any wheel fails, or 2 for invalid or
+empty input. All wheels are checked even when one fails.
 
 ## What it checks
 
@@ -231,6 +289,10 @@ Use representative import/CLI checks for your own distribution.
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+The optional schema parity test uses a Draft 2020-12 validator. To include it
+in a development environment, install `jsonschema>=4.18,<5` there before
+running the suite; the CLI does not depend on it.
 
 This version targets Python wheels only. Not yet implemented: source-package
 building, npm, container builds, Windows integration verification, package

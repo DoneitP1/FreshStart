@@ -48,6 +48,26 @@ class TestFreshStart(unittest.TestCase):
         self.assertEqual(archive["status"], "fail")
         self.assertIn("METADATA Name", archive["detail"])
 
+    def test_invalid_wheel_records_skipped_runtime(self):
+        renamed = self.good.rename(self.root / "different_project-0.1.0-py3-none-any.whl")
+        malformed = self.root / "malformed-0.1.0-py3-none-any.whl"
+        malformed.write_bytes(b"not a zip archive")
+        for path, expected_error in ((renamed, "METADATA Name"),
+                                     (malformed, "File is not a zip file")):
+            with self.subTest(path=path.name):
+                response = self.cli(path, "--run", "--import", "freshstart_demo", "--json")
+                self.assertEqual(response.returncode, 1, response.stderr)
+                report = json.loads(response.stdout)
+                self.assertEqual(report["mode"], "consumer")
+                checks = {c["phase"]: c for c in report["checks"]}
+                self.assertEqual(checks["archive"]["status"], "fail")
+                self.assertIn(expected_error, checks["archive"]["detail"])
+                self.assertIn("runtime", checks)
+                self.assertEqual(checks["runtime"]["status"], "skip")
+                self.assertIn("package execution not attempted", checks["runtime"]["detail"])
+                self.assertNotIn("venv", checks)
+                self.assertNotIn("install", checks)
+
     def test_mismatched_dist_info_directory(self):
         path = self.root / "freshstart_demo-0.1.0-1-py3-none-any.whl"
         old, new = "freshstart_demo-0.1.0.dist-info", "other-0.1.0.dist-info"
@@ -61,59 +81,112 @@ class TestFreshStart(unittest.TestCase):
         self.assertEqual(response.returncode, 1)
         self.assertIn("does not match .dist-info directory", response.stdout)
 
-    def test_mismatched_filename_version_rejected_statically(self):
-        path = self.root / "freshstart_demo-9.9.0-py3-none-any.whl"
-        path.write_bytes(self.good.read_bytes())
-        response = self.cli(path, "--json")
-        self.assertEqual(response.returncode, 1)
-        payload = json.loads(response.stdout)
-        archive = next(c for c in payload["checks"] if c["phase"] == "archive")
-        self.assertEqual(archive["status"], "fail")
-        self.assertIn("METADATA Version", archive["detail"])
-
-    def test_mismatched_dist_info_version_rejected_statically(self):
-        out_dir = self.root / "dist_version_mismatch"
-        out_dir.mkdir(exist_ok=True)
-        path = out_dir / "freshstart_demo-0.1.0-py3-none-any.whl"
-        old, new = "freshstart_demo-0.1.0.dist-info", "freshstart_demo-0.2.0.dist-info"
-        with zipfile.ZipFile(self.good) as source, zipfile.ZipFile(path, "w") as target:
-            for name in source.namelist():
-                data = source.read(name)
-                if name.endswith("/RECORD"):
-                    data = data.replace(old.encode(), new.encode())
-                target.writestr(name.replace(old, new), data)
-        response = self.cli(path, "--json")
-        self.assertEqual(response.returncode, 1)
-        self.assertIn("version does not match .dist-info", response.stdout)
-
-    def test_valid_version_with_build_tag_and_normalization_accepted(self):
+    def _rewrite_wheel_version(self, filename: str, wheel_version: str) -> Path:
         import base64
         import hashlib
 
-        build_path = self.root / "freshstart_demo-0.1.0-1-py3-none-any.whl"
-        build_path.write_bytes(self.good.read_bytes())
-        response = self.cli(build_path, "--json")
-        self.assertEqual(response.returncode, 0, response.stdout)
-
-        norm_path = self.root / "freshstart_demo-0.1.0_rc1-2b-py3-none-any.whl"
-        old_dist = "freshstart_demo-0.1.0.dist-info"
-        new_dist = "freshstart_demo-0.1.0_rc1.dist-info"
-        with zipfile.ZipFile(self.good) as source, zipfile.ZipFile(norm_path, "w") as target:
+        out_dir = self.root / f"wv_{filename.replace('.', '_')}"
+        out_dir.mkdir(exist_ok=True)
+        path = out_dir / "freshstart_demo-0.1.0-py3-none-any.whl"
+        dist_dir = "freshstart_demo-0.1.0.dist-info"
+        with zipfile.ZipFile(self.good) as source, zipfile.ZipFile(path, "w") as target:
             entries = []
             for name in source.namelist():
                 if name.endswith("/RECORD"):
                     continue
                 data = source.read(name)
-                if name.endswith("/METADATA"):
-                    data = data.replace(b"Version: 0.1.0", b"Version: 0.1.0+RC1")
-                new_name = name.replace(old_dist, new_dist)
-                target.writestr(new_name, data)
+                if name.endswith("/WHEEL"):
+                    data = data.replace(b"Wheel-Version: 1.0", f"Wheel-Version: {wheel_version}".encode("utf-8"))
+                target.writestr(name, data)
                 digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode("ascii").rstrip("=")
-                entries.append(f"{new_name},sha256={digest},{len(data)}")
-            entries.append(f"{new_dist}/RECORD,,")
-            target.writestr(f"{new_dist}/RECORD", "\n".join(entries) + "\n")
-        response = self.cli(norm_path, "--json")
-        self.assertEqual(response.returncode, 0, response.stdout)
+                entries.append(f"{name},sha256={digest},{len(data)}")
+            entries.append(f"{dist_dir}/RECORD,,")
+            target.writestr(f"{dist_dir}/RECORD", "\n".join(entries) + "\n")
+        return path
+
+    def _rewrite_metadata(self, label: str, metadata_version: str, license_entries: list[str],
+                          license_files: dict[str, bytes]) -> Path:
+        """Rebuild the good wheel with other METADATA headers and license files, keeping RECORD correct."""
+        import base64
+        import hashlib
+
+        out_dir = self.root / f"lf_{label}"
+        out_dir.mkdir(exist_ok=True)
+        path = out_dir / "freshstart_demo-0.1.0-py3-none-any.whl"
+        dist_dir = "freshstart_demo-0.1.0.dist-info"
+        with zipfile.ZipFile(self.good) as source, zipfile.ZipFile(path, "w") as target:
+            members = [(name, source.read(name)) for name in source.namelist() if not name.endswith("/RECORD")]
+            members += [(f"{dist_dir}/licenses/{name}", data) for name, data in license_files.items()]
+            entries = []
+            for name, data in members:
+                if name.endswith("/METADATA"):
+                    headers = b"Metadata-Version: 2.1\nName: freshstart-demo\nVersion: 0.1.0\n"
+                    data = data.replace(headers, f"Metadata-Version: {metadata_version}\nName: freshstart-demo\nVersion: 0.1.0\n".encode()
+                                        + "".join(f"License-File: {entry}\n" for entry in license_entries).encode())
+                target.writestr(name, data)
+                digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode("ascii").rstrip("=")
+                entries.append(f"{name},sha256={digest},{len(data)}")
+            entries.append(f"{dist_dir}/RECORD,,")
+            target.writestr(f"{dist_dir}/RECORD", "\n".join(entries) + "\n")
+        return path
+
+    def test_declared_license_files_must_exist_for_metadata_2_4(self):
+        # Metadata 2.4+ must ship every License-File below .dist-info/licenses/.
+        present = self._rewrite_metadata("present", "2.4", ["LICENSE", "licenses/NOTICE.txt"],
+                                         {"LICENSE": b"MIT\n", "licenses/NOTICE.txt": b"notice\n"})
+        response = self.cli(present, "--json")
+        self.assertEqual(response.returncode, 0, response.stdout + response.stderr)
+        checks = [c for c in json.loads(response.stdout)["checks"] if c["phase"] == "license files"]
+        self.assertEqual([(c["status"], c["detail"]) for c in checks],
+                         [("pass", "2 License-File entries present in the licenses/ directory")])
+
+        # A declared file that is not in the wheel fails the inspection; the RECORD itself stays valid.
+        missing = self._rewrite_metadata("missing", "2.4", ["LICENSE", "AUTHORS"], {"AUTHORS": b"someone\n"})
+        response = self.cli(missing, "--json")
+        self.assertEqual(response.returncode, 1, response.stdout)
+        payload = json.loads(response.stdout)
+        failed = [c for c in payload["checks"] if c["phase"] == "license files"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0]["status"], "fail")
+        self.assertIn("LICENSE", failed[0]["detail"])
+        self.assertNotIn("AUTHORS", failed[0]["detail"])
+        self.assertTrue(all(c["status"] != "fail" for c in payload["checks"] if c["phase"] != "license files"))
+
+    def test_license_files_are_only_required_from_metadata_2_4(self):
+        # Older metadata carried no License-File, or kept the files elsewhere.
+        for label, version, declared in (("legacy", "2.1", ["LICENSE"]), ("undeclared", "2.4", [])):
+            with self.subTest(metadata_version=version):
+                path = self._rewrite_metadata(label, version, declared, {})
+                response = self.cli(path, "--json")
+                self.assertEqual(response.returncode, 0, response.stdout + response.stderr)
+                self.assertFalse(any(c["phase"] == "license files" for c in json.loads(response.stdout)["checks"]))
+
+    def test_wheel_version_rejects_unsupported_major_and_malformed(self):
+        for bad in ("99.0", "2.0", "0.9", "1", "1.0.0", "abc"):
+            path = self._rewrite_wheel_version(f"bad_{bad}", bad)
+            response = self.cli(path, "--json")
+            self.assertEqual(response.returncode, 1, f"expected failure for Wheel-Version {bad!r}: {response.stdout}")
+            payload = json.loads(response.stdout)
+            archive = next(c for c in payload["checks"] if c["phase"] == "archive")
+            self.assertEqual(archive["status"], "fail")
+            self.assertIn("Wheel-Version", archive["detail"])
+
+    def test_wheel_version_warns_on_newer_minor_and_accepts_1_0(self):
+        # 1.0 passes with no wheel-version warning
+        ok_resp = self.cli(self.good, "--json")
+        self.assertEqual(ok_resp.returncode, 0, ok_resp.stdout)
+        ok_payload = json.loads(ok_resp.stdout)
+        self.assertFalse(any(c["phase"] == "wheel version" for c in ok_payload["checks"]))
+
+        # 1.1 passes statically with a warning
+        minor_path = self._rewrite_wheel_version("minor_1_1", "1.1")
+        minor_resp = self.cli(minor_path, "--json")
+        self.assertEqual(minor_resp.returncode, 0, minor_resp.stdout)
+        minor_payload = json.loads(minor_resp.stdout)
+        warn_checks = [c for c in minor_payload["checks"] if c["phase"] == "wheel version"]
+        self.assertEqual(len(warn_checks), 1)
+        self.assertEqual(warn_checks[0]["status"], "warn")
+        self.assertIn("1.1", warn_checks[0]["detail"])
 
     def test_run_requires_explicit_permission(self):
         response = self.cli(self.good, "--import", "freshstart_demo")
@@ -167,6 +240,43 @@ class TestFreshStart(unittest.TestCase):
         self.assertEqual(report["comparison"]["removed_files"], ["freshstart_demo/core.py"])
         self.assertEqual(report["comparison"]["removed_entrypoints"], ["freshstart-demo"])
         self.assertEqual(report["checks"][-1]["status"], "skip")
+
+    def test_compare_show_files_limits_text_and_preserves_json(self):
+        added = [f"synth/new_{i:02}.txt" for i in range(12)]
+        previous = self._build_synthetic_wheel(
+            "synth-1.0-py3-none-any.whl", "1.0",
+            payload={"synth/old.txt": b"removed", "synth/data.txt": b"before"},
+        )
+        current = self._build_synthetic_wheel(
+            "synth-2.0-py3-none-any.whl", "2.0",
+            payload={"synth/data.txt": b"after", **dict.fromkeys(reversed(added), b"new")},
+        )
+        args = (current, "--compare", previous)
+        default = self.cli(*args)
+        self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertIn("removed files: synth/old.txt", default.stdout)
+        self.assertNotIn(added[0], default.stdout)
+        self.assertNotIn("synth/data.txt", default.stdout)
+
+        human = self.cli(*args, "--show-files")
+        self.assertEqual(human.returncode, 0, human.stderr)
+        self.assertIn("added files: " + ", ".join(added[:10]) + " (+2 more)", human.stdout)
+        self.assertNotIn(added[10], human.stdout)
+        self.assertEqual(human.stdout.count("removed files: synth/old.txt"), 1)
+        self.assertIn("changed files: synth/data.txt", human.stdout)
+
+        response = self.cli(*args, "--show-files", "--json")
+        self.assertEqual(response.returncode, 0, response.stderr)
+        report = json.loads(response.stdout)
+        self.assertEqual(report["mode"], "inspect")
+        self.assertEqual(report["comparison"]["added_files"], added)
+        self.assertEqual(report["comparison"]["removed_files"], ["synth/old.txt"])
+        self.assertEqual(report["comparison"]["changed_files"], ["synth/data.txt"])
+
+    def test_show_files_requires_compare(self):
+        response = self.cli(self.good, "--show-files")
+        self.assertEqual(response.returncode, 2)
+        self.assertIn("--show-files requires --compare", response.stderr)
 
     def test_compare_metadata_only_target_change(self):
         candidate = demo.make_wheel(self.root, version="0.3.0", target="freshstart_demo.core:greet")
@@ -310,10 +420,10 @@ class TestFreshStart(unittest.TestCase):
         self.assertIn("missing RECORD", response.stdout)
 
 
-    def _build_synthetic_wheel(self, filename, version, metadata_extra="", *, tags=("py3-none-any",)):
+    def _build_synthetic_wheel(self, filename, version, metadata_extra="", *, tags=("py3-none-any",), payload=None, dist_version=None):
         import base64, hashlib
         path = self.root / filename
-        dist = f"synth-{version}.dist-info"
+        dist = f"synth-{version if dist_version is None else dist_version}.dist-info"
         files = {
             "synth/__init__.py": b"VALUE = 1\n",
             f"{dist}/METADATA": (
@@ -324,6 +434,8 @@ class TestFreshStart(unittest.TestCase):
                 + "".join(f"Tag: {tag}\n" for tag in tags)
             ).encode("utf-8"),
         }
+        if payload:
+            files.update(payload)
         record_lines = []
         for name, data in files.items():
             digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
@@ -334,6 +446,47 @@ class TestFreshStart(unittest.TestCase):
                 z.writestr(name, data)
             z.writestr(f"{dist}/RECORD", "\n".join(record_lines) + "\n")
         return path
+
+    def test_distribution_version_equivalence(self):
+        cases = [
+            ("0.1.0", "0.1.0", "0.1.0", "1-"),
+            ("1.0rc1", "1.0-RC1", "1.0_rc1", "2b-"),
+            ("1.0a0", "v01.0-alpha", "1.0.0a", ""),
+            ("1.0.post1.dev0", "1.0-1.dev", "1.0_rev_01.dev0", ""),
+            ("1!2.0+abc.1", "01!2.0.0+ABC-01", "1!2.0+abc_1", ""),
+            ("2.0", "0!2.0.0", "2.0.0", ""),
+        ]
+        for filename_version, metadata, dist, build in cases:
+            with self.subTest(filename=filename_version, metadata=metadata, dist=dist):
+                path = self._build_synthetic_wheel(
+                    f"synth-{filename_version}-{build}py3-none-any.whl", metadata,
+                    dist_version=dist,
+                )
+                response = self.cli(path, "--json")
+                self.assertEqual(response.returncode, 0, response.stdout + response.stderr)
+
+    def test_distribution_version_mismatch_rejected_statically(self):
+        cases = [
+            ("9.9.0", "0.1.0", "0.1.0", "METADATA Version"),
+            ("0.1.0", "0.1.0", "0.2.0", ".dist-info directory"),
+            ("0.1.0_rc1", "0.1.0+RC1", "0.1.0_rc1", "METADATA Version"),
+            ("0.1.0+rc1", "0.1.0+RC1", "0.1.0_rc1", ".dist-info directory"),
+            ("1!2.0", "12.0", "1!2.0", "METADATA Version"),
+            ("1.0+local", "1.0", "1.0+local", "METADATA Version"),
+            ("1.0.post0", "1.0", "1.0.post0", "METADATA Version"),
+            ("1.0", "not_a_version", "1.0", "invalid distribution version"),
+        ]
+        for filename_version, metadata, dist, diagnostic in cases:
+            with self.subTest(filename=filename_version, metadata=metadata, dist=dist):
+                path = self._build_synthetic_wheel(
+                    f"synth-{filename_version}-py3-none-any.whl", metadata,
+                    dist_version=dist,
+                )
+                response = self.cli(path, "--json")
+                self.assertEqual(response.returncode, 1, response.stdout + response.stderr)
+                archive = next(c for c in json.loads(response.stdout)["checks"] if c["phase"] == "archive")
+                self.assertEqual(archive["status"], "fail")
+                self.assertIn(diagnostic, archive["detail"])
 
     def test_wheel_tags_match_as_sets(self):
         cases = [

@@ -154,12 +154,43 @@ def canonical_package(name: str) -> str:
 
 
 def canonical_wheel_version(version: str) -> str:
-    """Normalize versions using the wheel specification's filename escaping rule.
+    """Return a PEP 440 equality key without adding a runtime dependency."""
+    # The wheel specification uses PEP 440 normalization, not generic escaping.
+    # In particular, an epoch (!) or local version (+) is semantically significant.
+    match = re.fullmatch(
+        r"v?(?:(?P<epoch>[0-9]+)!)?(?P<release>[0-9]+(?:\.[0-9]+)*)"
+        r"(?:[-_.]?(?P<pre>alpha|beta|preview|pre|rc|a|b|c)[-_.]?(?P<pre_n>[0-9]+)?)?"
+        r"(?:-(?P<implicit_post>[0-9]+)|[-_.]?(?P<post>post|rev|r)[-_.]?(?P<post_n>[0-9]+)?)?"
+        r"(?:[-_.]?(?P<dev>dev)[-_.]?(?P<dev_n>[0-9]+)?)?"
+        r"(?:\+(?P<local>[a-z0-9]+(?:[-_.][a-z0-9]+)*))?",
+        version.strip(), flags=re.ASCII | re.IGNORECASE,
+    )
+    if match is None:
+        raise ValueError("invalid distribution version (expected PEP 440)")
 
-    Replaces runs of characters outside [A-Za-z0-9.] with '_' and lowercases
-    for PEP 440 case-insensitivity without inventing custom SemVer equivalence rules.
-    """
-    return re.sub(r"[^A-Za-z0-9.]+", "_", version.strip()).lower()
+    def number(value: str | None) -> str:
+        return (value or "0").lstrip("0") or "0"
+
+    # Release segments compare with trailing zero padding (1.0 == 1.0.0).
+    release = [number(part) for part in match["release"].split(".")]
+    while len(release) > 1 and release[-1] == "0":
+        release.pop()
+    result = ".".join(release)
+    epoch = number(match["epoch"])
+    if epoch != "0":
+        result = epoch + "!" + result
+    if match["pre"]:
+        pre = match["pre"].lower()
+        pre = {"alpha": "a", "beta": "b", "c": "rc", "pre": "rc", "preview": "rc"}.get(pre, pre)
+        result += pre + number(match["pre_n"])
+    if match["implicit_post"] or match["post"]:
+        result += ".post" + number(match["implicit_post"] or match["post_n"])
+    if match["dev"]:
+        result += ".dev" + number(match["dev_n"])
+    if match["local"]:
+        segments = re.split(r"[-_.]", match["local"].lower())
+        result += "+" + ".".join(number(part) if part.isdecimal() else part for part in segments)
+    return result
 
 
 def verify_wheel_tags(wheel: Path, tags: list[str]) -> None:
@@ -186,6 +217,12 @@ def verify_wheel_tags(wheel: Path, tags: list[str]) -> None:
         for py, abi, platform in declared
     ):
         raise ValueError("wheel filename compatibility tags do not match WHEEL Tag headers")
+
+
+def file_summary(paths: list[str]) -> str:
+    shown = paths[:10]
+    remaining = len(paths) - len(shown)
+    return ", ".join(shown) + (f" (+{remaining} more)" if remaining else "")
 
 
 def compare_releases(previous: Report, current: Report, strict: bool):
@@ -230,8 +267,7 @@ def compare_releases(previous: Report, current: Report, strict: bool):
     current.add("compare", "pass", f"{previous.version} -> {current.version}: "
                 f"{len(added)} added, {len(removed)} removed, {len(changed)} changed payload files")
     if removed:
-        current.add("removed files", "warn", ", ".join(removed[:10]) +
-                    (f" (+{len(removed)-10} more)" if len(removed) > 10 else ""))
+        current.add("removed files", "warn", file_summary(removed))
     for change in changed_entrypoints:
         current.add("changed entrypoint", "warn",
                     f"{change['name']}: {change['previous_target']} -> {change['current_target']}")
@@ -304,9 +340,22 @@ def inspect_wheel(wheel: Path, report: Report) -> bool:
             if report.direct_references:
                 report.add("dependencies", "warn", "direct-reference dependency detected; runtime check refused")
             wheel_metadata = email.parser.Parser().parsestr(read_small(z, f"{base}/WHEEL"))
+            wheel_version = wheel_metadata.get("Wheel-Version")
             tags = wheel_metadata.get_all("Tag")
-            if not wheel_metadata.get("Wheel-Version") or not tags:
+            if not wheel_version or not tags:
                 raise ValueError("missing Wheel-Version or Tag")
+            wv_match = re.fullmatch(r"(\d+)\.(\d+)", wheel_version.strip(), re.ASCII)
+            if not wv_match:
+                raise ValueError(f"invalid Wheel-Version: {wheel_version.strip()}")
+            wv_major, wv_minor = int(wv_match.group(1)), int(wv_match.group(2))
+            if wv_major != 1:
+                raise ValueError(f"unsupported Wheel-Version: {wheel_version.strip()} (supported major version is 1)")
+            if wv_minor > 0:
+                report.add(
+                    "wheel version",
+                    "warn",
+                    f"newer minor Wheel-Version {wheel_version.strip()}; supported version is 1.0",
+                )
             records = list(csv.reader(io.StringIO(read_small(z, f"{base}/RECORD"))))
             if any(len(row) != 3 for row in records):
                 raise ValueError("invalid RECORD row")
@@ -322,19 +371,31 @@ def inspect_wheel(wheel: Path, report: Report) -> bool:
             if unrecorded:
                 raise ValueError(f"{len(unrecorded)} files missing from RECORD")
             verify_record(z, records, base, report)
-            verify_wheel_tags(wheel, tags)
-            filename_fields = wheel.stem.split("-")
-            filename_name = canonical_package(filename_fields[0])
-            filename_version = canonical_wheel_version(filename_fields[1])
+            filename_name = canonical_package(wheel.name.partition("-")[0])
             dist_name, _, dist_version = base.removesuffix(".dist-info").rpartition("-")
             if filename_name != canonical_package(report.package):
                 raise ValueError("wheel filename distribution does not match METADATA Name")
             if filename_name != canonical_package(dist_name):
                 raise ValueError("wheel filename distribution does not match .dist-info directory")
+            verify_wheel_tags(wheel, tags)
+            filename_version = canonical_wheel_version(wheel.stem.split("-")[1])
             if filename_version != canonical_wheel_version(report.version):
                 raise ValueError("wheel filename version does not match METADATA Version")
             if filename_version != canonical_wheel_version(dist_version):
                 raise ValueError("wheel filename version does not match .dist-info directory")
+            # Metadata 2.4+ ships every License-File below the licenses/ directory (PEP 639).
+            metadata_version = re.fullmatch(r"(\d+)\.(\d+)", (md.get("Metadata-Version") or "").strip())
+            license_files = [path.strip() for path in dict.fromkeys(md.get_all("License-File", [])) if path.strip()]
+            if metadata_version and (int(metadata_version[1]), int(metadata_version[2])) >= (2, 4) and license_files:
+                missing = [path for path in license_files if f"{base}/licenses/{path}" not in files]
+                if missing:
+                    report.add("license files", "fail",
+                               "License-File entries missing from the licenses/ directory: " +
+                               ", ".join(missing[:10]) + (f" (+{len(missing)-10} more)" if len(missing) > 10 else ""),
+                               hint="Check the license file configuration of the build backend and build the wheel again.")
+                else:
+                    report.add("license files", "pass",
+                               f"{len(license_files)} License-File entries present in the licenses/ directory")
             entrypoint_path = f"{base}/entry_points.txt"
             if entrypoint_path in files:
                 config = configparser.ConfigParser(interpolation=None)
@@ -488,12 +549,54 @@ def runtime_check(wheel, report, args):
                         consumer, environment, args.timeout)
 
 
+def inspect_artifact(wheel: Path, report: Report, contract, contract_name: str | None) -> bool:
+    """Run the shared static inspection and optional contract validation."""
+    report.contract = contract_name
+    if not inspect_wheel(wheel, report):
+        return False
+    if contract:
+        for result in evaluate(contract, package=report.package, version=report.version,
+                               paths=report.archive_paths, entrypoints=report.entrypoints,
+                               size_bytes=report.size_bytes, uncompressed_bytes=report.uncompressed_bytes):
+            report.add(result.phase, "pass" if result.passed else "fail", result.detail, hint=result.hint)
+    return True
+
+
+def inspect_batch(wheels: list[Path], contract, contract_name: str | None, json_output: bool) -> int:
+    """Inspect sorted local wheel files without entering the runtime path."""
+    results = []
+    for wheel in wheels:
+        report = Report(wheel.name, "inspect")
+        inspect_artifact(wheel, report, contract, contract_name)
+        report.add("runtime", "skip", "batch inspection only; package execution not attempted")
+        results.append(report.data())
+        if not json_output:
+            print(f"FreshStart · {report.artifact} [inspect]")
+            for check in report.checks:
+                print(f"{check.status.upper():4}  {check.phase}: {check.detail}")
+                if check.hint:
+                    print(f"      Next: {check.hint}")
+            print("PASS" if report.passed else "FAIL")
+    passed = sum(result["passed"] for result in results)
+    summary = {"total": len(results), "passed": passed, "failed": len(results) - passed}
+    if json_output:
+        print(json.dumps({"schema_version": 3, "mode": "batch", "summary": summary,
+                          "results": results, "passed": summary["failed"] == 0},
+                         indent=2, ensure_ascii=False))
+    else:
+        print(f"Batch: {passed}/{len(results)} passed; {summary['failed']} failed")
+    return 1 if summary["failed"] else 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="freshstart", description=__doc__)
     parser.add_argument("--version", action="version", version=__version__)
-    parser.add_argument("wheel", type=Path, help="local .whl file; not an URL or source directory")
+    parser.add_argument("wheel", type=Path, nargs="?", help="local .whl file; not an URL or source directory")
+    parser.add_argument("--batch", type=Path, metavar="DIR",
+                        help="statically inspect every regular .whl file directly in a local directory")
     parser.add_argument("--contract", type=Path, metavar="JSON", help="verify a local release contract without executing package code")
     parser.add_argument("--compare", type=Path, metavar="PREVIOUS_WHEEL", help="compare payload with a previous local wheel")
+    parser.add_argument("--show-files", action="store_true", help="list up to 10 paths per change type in --compare text output")
     parser.add_argument("--fail-on-removed-entrypoints", action="store_true", help="fail if comparison finds removed console scripts")
     parser.add_argument("--run", action="store_true", help="execute TRUSTED wheel in a temporary venv; not sandboxed")
     parser.add_argument("--import", dest="imports", action="append", default=[], metavar="MODULE",
@@ -501,15 +604,38 @@ def main(argv=None) -> int:
     parser.add_argument("--entrypoint", dest="entrypoints", action="append", default=[], metavar="NAME",
                         help="run installed CLI with --help; repeatable")
     parser.add_argument("--wheelhouse", type=Path, help="local wheel directory for dependencies (no package index)")
-    parser.add_argument("--timeout", type=int, default=90, help="seconds per subprocess (default 90)")
+    parser.add_argument("--timeout", type=int, help="seconds per subprocess (default 90)")
     parser.add_argument("--json", action="store_true", help="emit JSON instead of human-readable output")
     args = parser.parse_args(argv)
-    if args.wheel.suffix != ".whl" or not args.wheel.is_file():
+    if (args.wheel is None) == (args.batch is None):
+        parser.error("provide exactly one existing .whl file or --batch DIR")
+    batch_wheels = []
+    if args.batch is not None:
+        if (args.run or args.imports or args.entrypoints or args.wheelhouse or args.compare
+                or args.fail_on_removed_entrypoints or args.timeout is not None):
+            parser.error("--batch is static only; runtime and comparison options are not supported")
+        if not args.batch.is_dir():
+            parser.error("--batch requires an existing local directory")
+        try:
+            candidates = sorted((p for p in args.batch.iterdir() if p.suffix == ".whl"),
+                                key=lambda p: p.name)
+            if any(p.is_symlink() for p in candidates):
+                parser.error("--batch does not accept symbolic links to wheel files")
+            batch_wheels = [p for p in candidates if p.is_file()]
+        except OSError as error:
+            parser.error(f"cannot list batch directory: {error}")
+        if not batch_wheels:
+            parser.error("--batch directory contains no regular .whl files")
+    elif args.wheel.suffix != ".whl" or not args.wheel.is_file():
         parser.error("provide an existing .whl file")
+    if args.timeout is None:
+        args.timeout = 90
     if args.compare and (args.compare.suffix != ".whl" or not args.compare.is_file()):
         parser.error("--compare requires an existing .whl file")
     if args.fail_on_removed_entrypoints and not args.compare:
         parser.error("--fail-on-removed-entrypoints requires --compare")
+    if args.show_files and not args.compare:
+        parser.error("--show-files requires --compare")
     if not 1 <= args.timeout <= 3600:
         parser.error("--timeout must be between 1 and 3600 seconds")
     if (args.imports or args.entrypoints or args.wheelhouse) and not args.run:
@@ -530,16 +656,12 @@ def main(argv=None) -> int:
             contract = load_contract(args.contract)
         except (OSError, ValueError, UnicodeError, RecursionError) as error:
             parser.error(f"invalid release contract: {error}")
+    contract_name = args.contract.name if args.contract else None
+    if args.batch is not None:
+        return inspect_batch(batch_wheels, contract, contract_name, args.json)
     wheel = args.wheel.resolve()
     report = Report(wheel.name, "consumer" if args.run else "inspect")
-    if args.contract:
-        report.contract = args.contract.name
-    if inspect_wheel(wheel, report):
-        if contract:
-            for result in evaluate(contract, package=report.package, version=report.version,
-                                   paths=report.archive_paths, entrypoints=report.entrypoints,
-                                   size_bytes=report.size_bytes, uncompressed_bytes=report.uncompressed_bytes):
-                report.add(result.phase, "pass" if result.passed else "fail", result.detail, hint=result.hint)
+    if inspect_artifact(wheel, report, contract, contract_name):
         if args.compare:
             previous = Report(args.compare.name, "inspect")
             inspect_wheel(args.compare.resolve(), previous)
@@ -548,11 +670,11 @@ def main(argv=None) -> int:
                 for check in previous.checks:
                     if check.status == "fail":
                         report.add("previous archive", "fail", check.detail)
-        if args.run and report.passed:
-            runtime_check(wheel, report, args)
-        elif args.run:
-            report.add("runtime", "skip", "static release checks failed; package execution not attempted")
-    if not args.run:
+    if args.run and report.passed:
+        runtime_check(wheel, report, args)
+    elif args.run:
+        report.add("runtime", "skip", "static release checks failed; package execution not attempted")
+    else:
         report.add("runtime", "skip", "inspection only; pass --run and a smoke check to execute trusted code")
     if args.json:
         print(json.dumps(report.data(), indent=2, ensure_ascii=False))
@@ -561,6 +683,12 @@ def main(argv=None) -> int:
         for check in report.checks:
             label = check.status.upper()
             print(f"{label:4}  {check.phase}: {check.detail}")
+            if args.show_files and check.phase == "compare" and report.comparison:
+                # Removed files already have their own warning.
+                for kind in ("added", "changed"):
+                    paths = report.comparison[f"{kind}_files"]
+                    if paths:
+                        print(f"      {kind} files: {file_summary(paths)}")
             if check.hint:
                 print(f"      Next: {check.hint}")
         print("PASS" if report.passed else "FAIL")
